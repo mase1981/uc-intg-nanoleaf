@@ -7,49 +7,44 @@ Nanoleaf remote entity for Unfolded Circle integration.
 
 import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
-import ucapi
-from ucapi.remote import Commands, Features, States
-from ucapi.ui import Buttons, Size, create_btn_mapping, create_ui_text, create_ui_icon, UiPage
+from ucapi import StatusCodes
+from ucapi.remote import Attributes, Commands, Features, States
+from ucapi.ui import Buttons, Size, UiPage, create_btn_mapping, create_ui_text
+from ucapi_framework import RemoteEntity
 
-from uc_intg_nanoleaf.client import NanoleafClient, NanoleafDevice
+from uc_intg_nanoleaf.config import NanoleafConfig
+from uc_intg_nanoleaf.device import NanoleafHub
 
 _LOG = logging.getLogger(__name__)
 
 
-class NanoleafRemote:
+class NanoleafRemote(RemoteEntity):
     """Nanoleaf remote entity with scalable SKU-based UI organization."""
-    
-    def __init__(self, api: ucapi.IntegrationAPI, client: NanoleafClient, config: 'NanoleafConfig'):
-        self._api = api
-        self._client = client
-        self._config = config
-        self._device_throttle = {}
-        self._global_throttle = 0
-        self._device_states = {}
-        
-        self._discovered_devices = self._config.devices
-        _LOG.info(f"Creating remote with {len(self._discovered_devices)} discovered devices")
-        
-        features = [Features.ON_OFF, Features.SEND_CMD]
+
+    def __init__(self, device_config: NanoleafConfig, device: NanoleafHub) -> None:
+        self._device = device
+        self._discovered_devices = device_config.devices
+
         simple_commands = self._generate_simple_commands()
         button_mapping = self._generate_button_mapping()
         ui_pages = self._create_scalable_ui_pages()
-        
-        self.entity = ucapi.Remote(
-            identifier="nanoleaf_remote_main",
-            name={"en": "Nanoleaf Remote"},
-            features=features,
-            attributes={"state": States.ON},
+
+        super().__init__(
+            device_config.identifier,
+            device_config.name,
+            [Features.ON_OFF, Features.SEND_CMD],
+            {Attributes.STATE: States.UNKNOWN},
             simple_commands=simple_commands,
             button_mapping=button_mapping,
             ui_pages=ui_pages,
-            cmd_handler=self.cmd_handler
+            cmd_handler=self._handle_command,
         )
-        
+        self.subscribe_to_device(device)
+
         _LOG.info(f"Nanoleaf remote entity created with {len(simple_commands)} commands and {len(ui_pages)} UI pages")
-    
+
     def _generate_simple_commands(self) -> List[str]:
         """Generate all available commands for discovered devices."""
         commands = []
@@ -372,412 +367,44 @@ class NanoleafRemote:
             page.add(create_ui_text("All Off", 2, 5, Size(2, 1), "ALL_OFF"))
         
         return y
-    
-    async def push_initial_state(self):
-        """Push initial state to the remote entity."""
-        _LOG.info("Setting initial remote entity state")
-        
-        if not self._api.configured_entities.contains(self.entity.id):
-            _LOG.warning(f"Entity {self.entity.id} not in configured entities yet")
+
+    async def sync_state(self) -> None:
+        if self._device.state == "UNAVAILABLE":
+            self.update({Attributes.STATE: States.UNAVAILABLE})
             return
-        
-        initial_state = States.ON
-        initial_attributes = {"state": initial_state}
-        self._api.configured_entities.update_attributes(self.entity.id, initial_attributes)
-        _LOG.info(f"Initial state set successfully - remote entity is {initial_state}")
+        self.update({Attributes.STATE: States.ON if self._device.remote_on else States.OFF})
 
-    async def _check_throttle(self, device_id: str) -> bool:
-        """Check if command should be throttled."""
-        import time
-        
-        current_time = time.time()
-        
-        # Global throttle
-        if current_time - self._global_throttle < 0.1:
-            return False
-        
-        # Device-specific throttle
-        last_time = self._device_throttle.get(device_id, 0)
-        if current_time - last_time < 0.3:
-            return False
-        
-        self._global_throttle = current_time
-        self._device_throttle[device_id] = current_time
-        return True
-
-    async def cmd_handler(self, entity: ucapi.Entity, cmd_id: str, params: dict[str, Any] | None) -> ucapi.StatusCodes:
-        """Handle remote entity commands."""
-        _LOG.info("Remote command: %s %s", cmd_id, params)
-        
-        if not self._client:
-            return ucapi.StatusCodes.SERVICE_UNAVAILABLE
-        
+    async def _handle_command(self, entity: Any, cmd_id: str, params: dict[str, Any] | None) -> StatusCodes:
+        params = params or {}
         try:
             if cmd_id == Commands.ON:
-                return await self._handle_on()
-            elif cmd_id == Commands.OFF:
-                return await self._handle_off()
-            elif cmd_id == Commands.SEND_CMD:
-                return await self._handle_send_cmd(params)
+                self._device.set_remote_on(True)
+                return StatusCodes.OK
+            if cmd_id == Commands.OFF:
+                self._device.set_remote_on(False)
+                return StatusCodes.OK
+
+            if cmd_id == Commands.SEND_CMD:
+                if "command" not in params:
+                    return StatusCodes.BAD_REQUEST
+                repeat = max(1, int(params.get("repeat", 1) or 1))
+                commands = [str(params["command"])] * repeat
+            elif cmd_id == Commands.SEND_CMD_SEQUENCE:
+                sequence = params.get("sequence", [])
+                commands = sequence.split(",") if isinstance(sequence, str) else list(sequence or [])
+                if not commands:
+                    return StatusCodes.BAD_REQUEST
             else:
-                return ucapi.StatusCodes.NOT_IMPLEMENTED
-                
+                return StatusCodes.NOT_IMPLEMENTED
+
+            delay = int(params.get("delay", 0) or 0) / 1000
+            throttle = len(commands) == 1
+            for index, command in enumerate(commands):
+                if not await self._device.execute_command(str(command).strip(), throttle=throttle):
+                    return StatusCodes.SERVER_ERROR
+                if delay and index < len(commands) - 1:
+                    await asyncio.sleep(delay)
+            return StatusCodes.OK
         except Exception as e:
             _LOG.error("Error handling remote command %s: %s", cmd_id, e, exc_info=True)
-            return ucapi.StatusCodes.SERVER_ERROR
-    
-    async def _handle_on(self) -> ucapi.StatusCodes:
-        """Handle remote ON command."""
-        self._api.configured_entities.update_attributes(self.entity.id, {"state": States.ON})
-        return ucapi.StatusCodes.OK
-    
-    async def _handle_off(self) -> ucapi.StatusCodes:
-        """Handle remote OFF command."""
-        self._api.configured_entities.update_attributes(self.entity.id, {"state": States.OFF})
-        return ucapi.StatusCodes.OK
-    
-    async def _handle_send_cmd(self, params: dict[str, Any] | None) -> ucapi.StatusCodes:
-        """Handle SEND_CMD command."""
-        if not params or "command" not in params:
-            return ucapi.StatusCodes.BAD_REQUEST
-        
-        command = params["command"]
-        success = await self._execute_nanoleaf_command(command)
-        return ucapi.StatusCodes.OK if success else ucapi.StatusCodes.SERVER_ERROR
-    
-    async def _execute_nanoleaf_command(self, command: str) -> bool:
-        """Execute a Nanoleaf command."""
-        try:
-            if not self._discovered_devices or command == "NO_DEVICES":
-                return False
-            
-            if command.startswith("ALL_"):
-                return await self._execute_global_command(command)
-            
-            return await self._execute_device_command(command)
-            
-        except Exception as e:
-            _LOG.error(f"Error executing Nanoleaf command {command}: {e}")
-            return False
-    
-    async def _execute_global_command(self, command: str) -> bool:
-        """Execute global commands affecting all devices."""
-        _LOG.info(f"Executing global command: {command} for {len(self._discovered_devices)} devices")
-        
-        tasks = []
-        
-        for device_id, device_info in self._discovered_devices.items():
-            device_name = device_info.get('name', f"Device_{device_id}")
-            _LOG.info(f"Creating task for device: {device_name} ({device_id})")
-            
-            if command == "ALL_ON":
-                task = self._execute_device_action_safe(device_id, "turn_on", device_name)
-            elif command == "ALL_OFF":
-                task = self._execute_device_action_safe(device_id, "turn_off", device_name)
-            elif command == "ALL_TOGGLE":
-                task = self._execute_device_action_safe(device_id, "toggle", device_name)
-            elif command == "ALL_IDENTIFY":
-                task = self._execute_device_action_safe(device_id, "identify", device_name)
-            else:
-                _LOG.warning(f"Unknown global command: {command}")
-                continue
-            
-            tasks.append(task)
-        
-        if tasks:
-            _LOG.info(f"Executing {len(tasks)} device tasks for global command {command}")
-            try:
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-                success_count = 0
-                
-                for i, result in enumerate(results):
-                    device_id = list(self._discovered_devices.keys())[i]
-                    device_name = self._discovered_devices[device_id].get('name', f"Device_{device_id}")
-                    
-                    if isinstance(result, Exception):
-                        _LOG.error(f"Exception for device {device_name}: {result}")
-                    elif result is True:
-                        success_count += 1
-                        _LOG.info(f"SUCCESS: {device_name} completed {command}")
-                    else:
-                        _LOG.warning(f"FAILED: {device_name} failed {command}")
-                
-                _LOG.info(f"Global command {command} completed: {success_count}/{len(tasks)} devices succeeded")
-                return success_count > 0
-                
-            except Exception as e:
-                _LOG.error(f"Error executing global command {command}: {e}", exc_info=True)
-                return False
-        else:
-            _LOG.warning(f"No tasks created for global command {command}")
-            return False
-    
-    async def _execute_device_action_safe(self, device_id: str, action: str, device_name: str) -> bool:
-        """Safely execute an action on a device."""
-        try:
-            _LOG.info(f"Executing {action} on device {device_name} ({device_id})")
-            
-            # Skip throttling for global commands to ensure all devices execute
-            # Global commands are user-initiated and should execute immediately
-            # if not await self._check_throttle(device_id):
-            #     _LOG.debug(f"Throttle skipped for global command on {device_name}")
-            #     return True
-            
-            device_info = self._discovered_devices.get(device_id)
-            if not device_info:
-                _LOG.error(f"Device info not found for {device_id}")
-                return False
-            
-            # Create device object
-            ip_address = device_info.get("ip_address")
-            auth_token = device_info.get("auth_token")
-            
-            if not ip_address or not auth_token:
-                _LOG.error(f"Missing IP ({ip_address}) or auth token for device {device_name}")
-                return False
-            
-            device = NanoleafDevice(ip_address, auth_token, device_info)
-            
-            if action == "turn_on":
-                _LOG.info(f"Turning ON device {device_name}")
-                result = await self._client.turn_on(device)
-                if result:
-                    self._device_states[device_id] = True
-                    _LOG.info(f"✅ Successfully turned ON {device_name}")
-                else:
-                    _LOG.error(f"❌ Failed to turn ON {device_name}")
-                return result
-            elif action == "turn_off":
-                _LOG.info(f"Turning OFF device {device_name}")
-                result = await self._client.turn_off(device)
-                if result:
-                    self._device_states[device_id] = False
-                    _LOG.info(f"✅ Successfully turned OFF {device_name}")
-                else:
-                    _LOG.error(f"❌ Failed to turn OFF {device_name}")
-                return result
-            elif action == "toggle":
-                # Get current state and toggle
-                current_state = await self._get_device_state(device_id, device)
-                _LOG.info(f"Toggle for {device_name}: current state is {'ON' if current_state else 'OFF'}")
-                
-                if current_state:
-                    _LOG.info(f"Toggling {device_name} from ON to OFF")
-                    result = await self._client.turn_off(device)
-                    if result:
-                        self._device_states[device_id] = False
-                        _LOG.info(f"✅ Toggled {device_name} OFF")
-                    else:
-                        _LOG.error(f"❌ Failed to toggle {device_name} OFF")
-                else:
-                    _LOG.info(f"Toggling {device_name} from OFF to ON")
-                    result = await self._client.turn_on(device)
-                    if result:
-                        self._device_states[device_id] = True
-                        _LOG.info(f"✅ Toggled {device_name} ON")
-                    else:
-                        _LOG.error(f"❌ Failed to toggle {device_name} ON")
-                
-                return result
-            elif action == "identify":
-                _LOG.info(f"Identifying device {device_name}")
-                result = await self._client.identify_device(device)
-                if result:
-                    _LOG.info(f"✅ Successfully identified {device_name}")
-                else:
-                    _LOG.error(f"❌ Failed to identify {device_name}")
-                return result
-            else:
-                _LOG.error(f"Unknown action: {action}")
-                return False
-                
-        except Exception as e:
-            _LOG.error(f"Exception executing {action} on device {device_name}: {e}", exc_info=True)
-            return False
-
-    async def _get_device_state(self, device_id: str, device: NanoleafDevice = None) -> bool:
-        """Get current device state."""
-        try:
-            if device is None:
-                device_info = self._discovered_devices.get(device_id)
-                if not device_info:
-                    return False
-                
-                ip_address = device_info.get("ip_address")
-                auth_token = device_info.get("auth_token")
-                device = NanoleafDevice(ip_address, auth_token, device_info)
-            
-            # Get fresh device info
-            device_info = await self._client.get_device_info(device)
-            if device_info and "state" in device_info:
-                state = device_info["state"].get("on", {}).get("value", False)
-                self._device_states[device_id] = state
-                return state
-            
-            # Fallback to cached state
-            return self._device_states.get(device_id, False)
-            
-        except Exception as e:
-            _LOG.warning(f"Failed to get state for device {device_id}: {e}")
-            return self._device_states.get(device_id, False)
-    
-    async def _execute_device_command(self, command: str) -> bool:
-        """Execute a command on a specific device."""
-        for device_id, device_info in self._discovered_devices.items():
-            device_name = device_info.get("name", f"Device_{device_id}")
-            device_prefix = self._clean_command_name(device_name)
-            
-            if command.startswith(device_prefix + "_"):
-                if not await self._check_throttle(device_id):
-                    return True
-                
-                action_part = command[len(device_prefix)+1:]
-                
-                try:
-                    # Create device object
-                    ip_address = device_info.get("ip_address")
-                    auth_token = device_info.get("auth_token")
-                    
-                    if not ip_address or not auth_token:
-                        _LOG.error(f"Missing IP or auth token for device {device_name}")
-                        return False
-                    
-                    device = NanoleafDevice(ip_address, auth_token, device_info)
-                    
-                    return await self._execute_device_action(device, action_part, device_info, device_id)
-                    
-                except Exception as e:
-                    _LOG.error(f"Exception executing action on device {device_name}: {e}")
-                    return False
-        
-        return False
-    
-    async def _execute_device_action(self, device: NanoleafDevice, action: str, device_info: Dict[str, Any], device_id: str = None) -> bool:
-        """Execute a specific action on a device."""
-        try:
-            if action == "ON":
-                result = await self._client.turn_on(device)
-                if result and device_id:
-                    self._device_states[device_id] = True
-                return result
-            elif action == "OFF":
-                result = await self._client.turn_off(device)
-                if result and device_id:
-                    self._device_states[device_id] = False
-                return result
-            elif action == "TOGGLE":
-                if device_id:
-                    current_state = await self._get_device_state(device_id, device)
-                    _LOG.info(f"Toggle for {device.name}: current state is {'ON' if current_state else 'OFF'}")
-                    
-                    if current_state:
-                        result = await self._client.turn_off(device)
-                        if result:
-                            self._device_states[device_id] = False
-                    else:
-                        result = await self._client.turn_on(device)
-                        if result:
-                            self._device_states[device_id] = True
-                    
-                    return result
-                else:
-                    # Fallback - just turn on
-                    return await self._client.turn_on(device)
-            elif action == "IDENTIFY":
-                return await self._client.identify_device(device)
-            elif action.startswith("BRIGHTNESS_"):
-                if "UP" in action:
-                    brightness = min(100, device.brightness + 20)
-                elif "DOWN" in action:
-                    brightness = max(1, device.brightness - 20)
-                else:
-                    # Extract percentage
-                    parts = action.split("_")
-                    brightness = 50
-                    for part in parts:
-                        if part.isdigit():
-                            brightness = int(part)
-                            break
-                return await self._client.set_brightness(device, brightness)
-            elif action.startswith("COLOR_"):
-                color_map = {
-                    "RED": (0, 100),      # Hue, Saturation
-                    "GREEN": (120, 100),
-                    "BLUE": (240, 100),
-                    "WHITE": (0, 0),
-                    "PURPLE": (300, 100),
-                    "YELLOW": (60, 100),
-                    "WARM": (30, 50),
-                    "COOL": (210, 30)
-                }
-                color_name = action.replace("COLOR_", "")
-                if color_name in color_map:
-                    hue, sat = color_map[color_name]
-                    await self._client.set_hue(device, hue)
-                    await self._client.set_saturation(device, sat)
-                    return True
-                return False
-            elif action.startswith("TEMP_"):
-                device_type = device_info.get("device_type", "")
-                
-                # Elements devices should use color commands instead of temperature commands
-                if device_type == "elements":
-                    _LOG.info(f"Elements device detected, converting TEMP command to COLOR command for {device.name}")
-                    # Convert TEMP command to COLOR command for Elements
-                    if action == "TEMP_WARM":
-                        color_action = "COLOR_WARM"
-                    elif action == "TEMP_COOL":
-                        color_action = "COLOR_COOL"
-                    else:
-                        # For specific Kelvin values, map to closest color
-                        if "2700K" in action:
-                            color_action = "COLOR_WARM"
-                        elif "4000K" in action or "6500K" in action:
-                            color_action = "COLOR_COOL"
-                        else:
-                            _LOG.warning(f"Unknown temperature action for Elements: {action}")
-                            return False
-                    
-                    # Execute as color command instead
-                    _LOG.info(f"Executing {color_action} instead of {action} for Elements device")
-                    return await self._execute_device_action(device, color_action, device_info, device_id)
-                
-                # Non-Elements devices use normal temperature commands
-                temp_map = {
-                    "WARM": 2700,
-                    "COOL": 6500,
-                    "2700K": 2700,
-                    "4000K": 4000,
-                    "6500K": 6500
-                }
-                
-                temp_name = action.replace("TEMP_", "")
-                if temp_name in temp_map:
-                    kelvin = temp_map[temp_name]
-                    _LOG.info(f"Setting color temperature to {kelvin}K for device {device.name} (type: {device_type})")
-                    result = await self._client.set_color_temperature(device, kelvin)
-                    _LOG.info(f"Color temperature command result: {result}")
-                    return result
-                _LOG.warning(f"Unknown temperature setting: {temp_name}")
-                return False
-            elif action.startswith("EFFECT_"):
-                effect_name = action.replace("EFFECT_", "").replace("_", " ")
-                
-                # Find matching effect from device's effect list
-                effects_list = device_info.get("effects_list", [])
-                for effect in effects_list:
-                    if self._clean_command_name(effect) == self._clean_command_name(effect_name):
-                        return await self._client.set_effect(device, effect)
-                
-                # If not found, try direct name
-                if effect_name in effects_list:
-                    return await self._client.set_effect(device, effect_name)
-                
-                return False
-            else:
-                _LOG.warning(f"Unknown action: {action}")
-                return False
-                
-        except Exception as e:
-            _LOG.error(f"Error executing action {action}: {e}", exc_info=True)
-            return False
+            return StatusCodes.SERVER_ERROR

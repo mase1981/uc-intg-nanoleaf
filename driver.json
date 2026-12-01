@@ -1,6 +1,6 @@
 {
     "driver_id": "uc_intg_nanoleaf",
-    "version": "0.1.7",
+    "version": "0.2.0",
     "min_core_api": "0.21.0",
     "name": {
         "en": "Nanoleaf Smart Lighting"
@@ -19,12 +19,25 @@
         "title": {
             "en": "Nanoleaf Device Setup"
         },
-        "settings": []
+        "settings": [
+            {
+                "id": "info",
+                "label": {
+                    "en": "Setup information"
+                },
+                "field": {
+                    "label": {
+                        "value": {
+                            "en": "Devices are discovered on the next screens. Have your Nanoleaf devices powered on and on the same network."
+                        }
+                    }
+                }
+            }
+        ]
     },
-    "release_date": "2025-01-19",
+    "release_date": "2026-12-01",
     "icon": "uc:leaf",
     "enabled": true,
-    "port": 9090,
     "mdns": {
         "name": "Nanoleaf Smart Lighting Integration",
         "mdns_type": "_uc-integration._tcp.local."

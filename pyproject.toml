@@ -1,41 +1,29 @@
 [build-system]
-requires = ["setuptools>=65.0", "wheel"]
+requires = ["setuptools>=65.0", "setuptools_scm[toml]>=6.2"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "uc-intg-nanoleaf"
-version = "0.1.0"
 description = "Nanoleaf integration for Unfolded Circle Remote Two/3"
-authors = [{name = "Meir Miyara", email = "meir.miyara@gmail.com"}]
 readme = "README.md"
-license = {text = "MPL-2.0"}
 requires-python = ">=3.11"
-keywords = ["unfoldedcircle", "remote", "integration", "nanoleaf", "smart-lighting"]
+license = {text = "MPL-2.0"}
+authors = [{name = "Meir Miyara", email = "meir.miyara@gmail.com"}]
+keywords = ["unfoldedcircle", "integration", "nanoleaf", "smart-lighting"]
 classifiers = [
-    "Development Status :: 4 - Beta",
-    "Intended Audience :: End Users/Desktop",
-    "License :: OSI Approved :: Mozilla Public License 2.0 (MPL-2.0)",
-    "Operating System :: OS Independent",
+    "Development Status :: 5 - Production/Stable",
+    "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)",
     "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
     "Topic :: Home Automation",
 ]
 dependencies = [
-    "ucapi>=0.3.1",
-    "aiohttp>=3.8.0",
+    "ucapi-framework>=1.10.0",
+    "ucapi>=0.8.0",
+    "aiohttp>=3.9.0",
+    "certifi>=2024.0.0",
     "zeroconf>=0.131.0",
-    "certifi>=2023.0.0",
 ]
-
-[project.optional-dependencies]
-dev = [
-    "pytest",
-    "pytest-asyncio",
-    "pytest-cov",
-    "black",
-    "flake8",
-    "mypy",
-]
+dynamic = ["version"]
 
 [project.urls]
 "Homepage" = "https://github.com/mase1981/uc-intg-nanoleaf"
@@ -43,23 +31,10 @@ dev = [
 "Source" = "https://github.com/mase1981/uc-intg-nanoleaf"
 
 [tool.setuptools]
-platforms = ["any"]
-zip-safe = false
+packages = ["uc_intg_nanoleaf"]
 
-[tool.setuptools.packages.find]
-include = ["uc_intg_nanoleaf*"]
+[tool.setuptools.dynamic]
+version = {attr = "uc_intg_nanoleaf.__version__"}
 
-[tool.black]
-line-length = 100
-target-version = ['py311']
-
-[tool.pytest.ini_options]
-asyncio_mode = "auto"
-testpaths = ["tests"]
-addopts = "--cov=uc_intg_nanoleaf --cov-report=html --cov-report=term-missing"
-
-[tool.mypy]
-python_version = "3.11"
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = true
+[project.scripts]
+uc-intg-nanoleaf = "uc_intg_nanoleaf:main"

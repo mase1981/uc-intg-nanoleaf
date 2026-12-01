@@ -324,11 +324,11 @@ class NanoleafClient:
                 if response.status == 200:
                     return await response.json()
                 else:
-                    _LOG.error(f"Failed to get device info: HTTP {response.status}")
+                    _LOG.debug(f"Failed to get device info: HTTP {response.status}")
                     return None
                     
         except Exception as e:
-            _LOG.error(f"Error getting device info: {e}")
+            _LOG.debug(f"Error getting device info: {e}")
             return None
 
     async def test_connection(self, device: NanoleafDevice) -> bool:
